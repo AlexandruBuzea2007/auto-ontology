@@ -408,6 +408,170 @@ Event types, multi-turn conversations, and the gateway trust boundary are in
 [docs/conversation-api.md](./docs/conversation-api.md). Every other operation is
 in the [OpenAPI spec](./docs/openapi/auto-ontology-api.json).
 
+## Connect your databases
+
+Auto Ontology reads the schema, keys, views and sample values of each database
+you connect, then builds an ontology (business terms, column meanings, join
+paths, measures) on top of it. This section shows how to connect each supported
+engine, with worked examples for a local Docker Compose setup. The reference for
+URL schemes, scoping and credential storage is
+[docs/connections.md](./docs/connections.md).
+
+### Two ways to add a connection
+
+| | `CONNECTION_STRINGS` (environment) | Connections (UI or API) |
+| --- | --- | --- |
+| Where | `.env` for Docker Compose, `--set connectionStrings=...` for Helm | **Settings → Connections**, or `POST /api/connections/test` then `POST /api/connections` (permission `connection:manage`) |
+| Engines | All 11, including SQLite and DuckDB | All except SQLite and DuckDB (BigQuery: API only) |
+| Schema and table filters | No | Yes: schema allowlist, `table_allow_regex`, `table_deny_regex` |
+| Change takes effect | After restarting the backend and ingestion service | Immediately (an ingest is triggered) |
+
+**Pick one per deployment.** When both are set, answering questions uses the UI
+connections while ingestion uses `CONNECTION_STRINGS`, and the two disagree.
+
+`CONNECTION_STRINGS` is a comma- or newline-separated list of URLs; the scheme
+picks the connector. Percent-encode special characters in user names and
+passwords (`@` → `%40`, `:` → `%3A`, `/` → `%2F`).
+
+### Connection URLs by engine
+
+| Engine | `CONNECTION_STRINGS` URL | UI / API fields (`type`) | Default port |
+| --- | --- | --- | --- |
+| PostgreSQL | `postgresql://USER:PASSWORD@HOST:5432/DATABASE` | `postgresql`: host, port, user, password, database | 5432 |
+| MySQL | `mysql://USER:PASSWORD@HOST:3306/DATABASE` | `mysql`: host, port, user, password, database | 3306 |
+| Snowflake (password) | `snowflake://USER:PASSWORD@ACCOUNT?warehouse=WH&database=DB` | `snowflake`: account, warehouse, user, password, database | — |
+| Snowflake (key pair) | `snowflake://USER@ACCOUNT?warehouse=WH&database=DB&private_key=<URL-safe base64 PEM>` | `snowflake`: account, warehouse, user, private_key, private_key_passphrase (optional), database | — |
+| Databricks | `databricks://token:ACCESS_TOKEN@HOST/CATALOG?http_path=/sql/1.0/warehouses/ID` | `databricks`: host, http_path, password (the access token), database (the catalog) | — |
+| ClickHouse | `clickhouse://USER:PASSWORD@HOST:8123/DATABASE` (add `?http_scheme=https` for TLS, e.g. ClickHouse Cloud on 8443) | `clickhouse`: host, port, user and password (both optional), database, http_scheme | 8123 |
+| Trino | `trino://USER[:PASSWORD]@HOST:8080/CATALOG?schema=SCHEMA` | `trino`: host, port, user, password (optional), database (the catalog), schema, http_scheme | 8080 |
+| BigQuery | `bigquery://PROJECT?location=US&credentials=<URL-safe base64 JSON key>` or `...&credentials_file=/secrets/sa.json` | `bigquery` (API only): database (project), credentials_json | — |
+| Apache Kyuubi | `kyuubi://USER:PASSWORD@HOST:10000/CATALOG?auth=token` | `kyuubi`: host, port, user, password, database, optional ssa_url and truststore | 10000 |
+| HeavyDB | `heavydb://USER:PASSWORD@HOST:6274/DATABASE?protocol=binary` | `heavydb`: host, port, user, password, database, protocol | 6274 |
+| DuckDB | `duckdb:///ABSOLUTE/PATH/file.duckdb` | not available | — |
+| SQLite | `sqlite:////ABSOLUTE/PATH/file.sqlite` (four slashes: scheme + absolute path) | not available | — |
+
+BigQuery has more options (cross-project datasets, billing caps, query
+history); see [docs/connections.md](./docs/connections.md#bigquery).
+
+### Give Auto Ontology a read-only account
+
+Auto Ontology only reads from your databases: catalog queries, sample values,
+join checks while building the ontology, and the `SELECT` statements it
+generates to answer questions. Connect with a dedicated read-only user rather
+than an admin account. For example:
+
+```sql
+-- PostgreSQL
+CREATE ROLE ao_reader LOGIN PASSWORD '<strong password>';
+GRANT CONNECT ON DATABASE sales TO ao_reader;
+GRANT USAGE ON SCHEMA public TO ao_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO ao_reader;
+
+-- MySQL
+CREATE USER 'ao_reader'@'%' IDENTIFIED BY '<strong password>';
+GRANT SELECT, SHOW VIEW ON sales.* TO 'ao_reader'@'%';
+```
+
+Without Vault, connection credentials are stored unencrypted in Auto Ontology's
+Postgres database, which is one more reason to keep them read-only. To store
+them in HashiCorp Vault instead, see [docs/connections.md](./docs/connections.md#vault).
+
+### Reaching your database from Docker Compose
+
+The backend and the ingestion service run in containers, so `localhost` in a
+connection URL means the container itself, not your machine. Use the address
+the containers can reach:
+
+| Your database runs… | Host to use in the URL |
+| --- | --- |
+| In the same Compose project (e.g. the bundled `postgres` service) | The service name, e.g. `postgres:5432` |
+| In another container on your machine | Join it to the Compose network (`docker network connect auto-ontology_default <container>`) and use the container name, or use `host.docker.internal` with its published port |
+| Directly on your machine (not in Docker) | `host.docker.internal` (Docker Desktop on macOS and Windows; on Linux add `extra_hosts: ["host.docker.internal:host-gateway"]`) |
+| On a remote server or a cloud service | Its normal host name; check that firewalls and allow-lists accept connections from where Auto Ontology runs |
+
+File-based databases (SQLite, DuckDB) must be visible **inside** both
+containers. Mount the folder read-only with a `docker-compose.override.yml`
+next to `docker-compose.yml` (Compose picks it up automatically):
+
+```yaml
+services:
+  auto-ontology:
+    volumes:
+      - /path/on/your/machine/data:/data:ro
+  ingestion-service:
+    volumes:
+      - /path/on/your/machine/data:/data:ro
+```
+
+and use the path inside the container, e.g. `sqlite:////data/shop/shop.sqlite`.
+With Helm, mount the files through a volume in your values instead.
+
+### Worked example: three engines in one deployment
+
+A local deployment connected to a Postgres database in the bundled `postgres`
+service, a MySQL database running in a separate container called
+`warehouse-mysql`, and two SQLite files:
+
+```sh
+# 1. Let the Auto Ontology containers reach the MySQL container by name
+docker network connect auto-ontology_default warehouse-mysql
+
+# 2. In .env (one line; never commit .env, it is git-ignored)
+CONNECTION_STRINGS=postgresql://ao_reader:<password>@postgres:5432/sales,mysql://ao_reader:<password>@warehouse-mysql:3306/dw,sqlite:////data/shop/shop.sqlite,sqlite:////data/hr/hr.sqlite
+
+# 3. Mount ./data read-only as shown above, then recreate the two services
+docker compose up -d auto-ontology ingestion-service
+```
+
+The ingestion service ingests every connection at startup (and then every
+`INGEST_INTERVAL_HOURS`, default 24). With semantic compilation enabled
+(`SEMANTIC_COMPILATION_ENABLED=true`, or the toggle in Settings), it then
+builds the ontology for each new database, which takes from a few minutes for a
+small database to much longer for one with hundreds of tables.
+
+### Adding a connection through the API
+
+The same steps as the UI form, scriptable with an
+[API token](./docs/authentication.md#api-tokens) of an admin account:
+
+```sh
+CONN='{"connection":{"type":"mysql","host":"warehouse-mysql","port":"3306","user":"ao_reader","password":"<password>","database":"dw","schemas":["dw"],"table_deny_regex":"^tmp_"}}'
+
+# Test first: returns {"success": true, "schemas": [...]}
+curl -s -X POST "$AUTO_ONTOLOGY_URL/api/connections/test" \
+  -H "x-api-key: $AUTO_ONTOLOGY_API_TOKEN" -H 'content-type: application/json' -d "$CONN"
+
+# Then save it; ingestion starts on its own
+curl -s -X POST "$AUTO_ONTOLOGY_URL/api/connections" \
+  -H "x-api-key: $AUTO_ONTOLOGY_API_TOKEN" -H 'content-type: application/json' -d "$CONN"
+```
+
+`PUT /api/connections/{database_name}` replaces a connection and
+`DELETE /api/connections/{database_name}` removes it together with its
+ingested catalog.
+
+### Check that it worked
+
+```sh
+# Databases Auto Ontology has ingested, with the time of the last pull
+curl -s -H "x-api-key: $AUTO_ONTOLOGY_API_TOKEN" "$AUTO_ONTOLOGY_URL/api/datasources/dbs"
+
+# Whether the ontology build is running and when it last succeeded
+curl -s -H "x-api-key: $AUTO_ONTOLOGY_API_TOKEN" "$AUTO_ONTOLOGY_URL/api/semantic-compilation/status"
+
+# Ingestion and compilation progress, per database
+docker logs -f auto-ontology-ingestion-service 2>&1 | grep -E "Data ingestion|Compilation complete|failed"
+```
+
+Common problems:
+
+| Symptom | Likely cause |
+| --- | --- |
+| Database missing from `/api/datasources/dbs` after a restart | A typo in the URL, an unreachable host (`localhost` used from inside a container), or UI connections taking precedence over `CONNECTION_STRINGS`; the ingestion log names the failing connection |
+| `connections: failed to open connector; skipping` in the log | Wrong credentials, a missing database, or a file path that does not exist inside the container |
+| Database listed but no terms appear | The ontology build has not run yet, is still running, or its model calls fail; check `semantic-compilation/status` and look for `HTTP/1.1 5xx` in the log |
+| SQLite or DuckDB file not found | The folder is not mounted into both containers, or the URL uses three slashes instead of four for an absolute path |
+
 ## Connectors, models, and predictions
 
 ### Sources
@@ -429,7 +593,8 @@ Auto Ontology connects to 12 engines:
 - SQLite
 
 Add connections under **Settings → Connections**, or list them in
-`CONNECTION_STRINGS`. See [docs/connections.md](./docs/connections.md) for
+`CONNECTION_STRINGS`. Step-by-step instructions and examples for each engine are in
+[Connect your databases](#connect-your-databases). See [docs/connections.md](./docs/connections.md) for
 URL schemes, scoping, and credential storage.
 
 ### Models
